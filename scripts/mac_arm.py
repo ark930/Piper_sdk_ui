@@ -7,6 +7,7 @@ import time
 import can
 from piper_sdk.piper_msgs.msg_v2 import (
     ArmMsgGripperCtrl,
+    ArmMsgJointConfig,
     ArmMsgJointCtrl,
     ArmMsgMasterSlaveModeConfig,
     ArmMsgMotionCtrl_1,
@@ -26,8 +27,10 @@ JOINTS = (0x2A5, 0x2A6, 0x2A7)
 DRIVES = tuple(range(0x261, 0x267))
 REQUIRED = (0x2A1, *JOINTS, *DRIVES)
 END_POSE = (0x2A2, 0x2A3, 0x2A4)
-TRACKED = frozenset((*REQUIRED, *END_POSE, 0x2A8, 0x473, 0x47C, 0x4AF))
+TRACKED = frozenset((*REQUIRED, *END_POSE, 0x2A8, 0x473, 0x476, 0x47C, 0x4AF))
 FRESH = 0.5
+ZERO_REPLY_TIMEOUT = 2.0
+ZERO_POSE_TOLERANCE = 500  # millidegrees, between opening and accepting the dialog
 PARAMS = C_PiperParamManager().GetPiperParamOrigin()
 # Millidegrees, rounded inward so a displayed endpoint is a valid SDK target.
 LIMITS = tuple(
@@ -51,6 +54,8 @@ class ArmSession:
         self.closed = False
         self.enable_request = None
         self.confirmed = False
+        self.pending_zero = None  # (motor, send time); the 0x476 reply has no motor number
+        self.zero_result = ""
         self.done = threading.Event()
         self.thread = threading.Thread(target=self._receive, name="piper-mac-rx", daemon=True)
         self.thread.start()
@@ -70,8 +75,8 @@ class ArmSession:
                     or (frame.dlc != 8 and frame.arbitration_id != 0x4AF)
                 ):
                     continue
+                now = time.monotonic()
                 with self.lock:
-                    now = time.monotonic()
                     if self.enable_request is not None and not self._fresh(REQUIRED, now):
                         self._disarm()
                     self.codec.DecodeMessage(frame, self.rx)
@@ -84,6 +89,16 @@ class ArmSession:
                                 reply.max_angle_limit * 100,
                             )
                             self.max_speed[reply.motor_num] = reply.max_joint_spd
+                    elif frame.arbitration_id == 0x476 and self.pending_zero:
+                        motor, sent = self.pending_zero
+                        reply = self.rx.arm_feedback_resp_set_instruction
+                        if now >= sent and reply.instruction_index == 0x75:
+                            if reply.is_set_zero_successfully == 1:
+                                self.zero_result = f"控制器已确认 J{motor} 零点写入，请核对该轴的实时角度。"
+                            else:
+                                self.zero_result = f"控制器未确认 J{motor} 零点写入成功（应答 0x{reply.is_set_zero_successfully:02X}）。"
+                            self.seen.pop(JOINTS[(motor - 1) // 2], None)
+                            self.pending_zero = None
                     elif frame.arbitration_id == 0x47C:
                         reply = self.rx.arm_feedback_current_motor_max_acc_limit
                         self.max_acc[reply.joint_motor_num] = reply.max_joint_acc
@@ -124,6 +139,8 @@ class ArmSession:
     def _blocker(self, now):
         if self.closed or self.error:
             return self.error or "连接已关闭"
+        if self.pending_zero:
+            return self._zero_reply_status(now)
         if not self._fresh(REQUIRED, now):
             return "等待完整的六轴角度、驱动器及机械臂状态反馈"
         status = self.rx.arm_status_msgs
@@ -172,6 +189,8 @@ class ArmSession:
                 if online and self._fresh(END_POSE, now)
                 else None,
                 blocker=self._blocker(now),
+                zero_blocker=self._zero_blocker(now),
+                zero_result=self._zero_reply_status(now),
                 ready=self.confirmed,
                 error=self.error,
                 pending=self.enable_request is not None and not self.confirmed,
@@ -339,6 +358,48 @@ class ArmSession:
             self.max_speed.clear()
             config = ArmMsgParamEnquiryAndConfig(param_setting=2)
             self._emit(T.PiperMsgParamEnquiryAndConfig, arm_param_enquiry_and_config=config)
+
+    def _zero_reply_status(self, now):
+        if self.pending_zero is None:
+            return self.zero_result
+        motor, sent = self.pending_zero
+        if now - sent >= ZERO_REPLY_TIMEOUT:
+            return f"J{motor} 零点写入未收到应答，结果未知。请核对实时角度，重新连接前请勿重试。"
+        return f"已发送 J{motor} 零点写入，等待控制器应答。"
+
+    def _zero_blocker(self, now):
+        if self.closed or self.error:
+            return self.error or "连接已关闭"
+        if self.pending_zero:
+            return self._zero_reply_status(now)
+        if not self._fresh(REQUIRED, now):
+            return "等待六轴角度、驱动及机械臂状态反馈"
+        if self.enable_request is not None or any(self._drives()):
+            return "请确认六个驱动器均已失能且无故障"
+        status = self.rx.arm_status_msgs
+        if status.ctrl_mode not in (0, 1) or status.arm_status not in (0, 1) or status.err_code:
+            return f"请核对控制模式 {status.ctrl_mode.name}、状态 {status.arm_status.name} 和错误 0x{status.err_code:04X}"
+        return ""
+
+    def zero_joint(self, motor, reference_angle):
+        """Write one motor's zero after rechecking the pose shown for confirmation."""
+        with self.lock:
+            if type(motor) is not int or not 1 <= motor <= 6:
+                raise ValueError("只能选择 J1 至 J6 中的一个关节")
+            now = time.monotonic()
+            reason = self._zero_blocker(now)
+            if reason:
+                raise ValueError(reason)
+            if type(reference_angle) is not int:
+                raise ValueError("缺少确认时的关节角度")
+            if abs(self._angles()[motor - 1] - reference_angle) > ZERO_POSE_TOLERANCE:
+                raise ValueError(f"J{motor} 在确认期间的位置已变化，请重新核对标定姿态。")
+            config = ArmMsgJointConfig(
+                joint_motor_num=motor, set_motor_current_pos_as_zero=0xAE, max_joint_acc=0x7FFF
+            )
+            self._emit(T.PiperMsgJointConfig, arm_joint_config=config)
+            self.pending_zero = (motor, now)
+            self.seen.pop(JOINTS[(motor - 1) // 2], None)
 
     def zero_gripper(self):
         with self.lock:

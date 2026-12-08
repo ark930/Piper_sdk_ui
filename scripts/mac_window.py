@@ -136,9 +136,19 @@ class MacWindow(QWidget):
         settings.addWidget(
             self.action("set_mount", "写入安装方向", "将写入安装方向并切换到 CAN 位置控制模式。确认安装方向正确？"), 2, 1
         )
+        self.zero_motor = QComboBox()
+        self.zero_motor.addItem("选择要标定的关节")
+        for motor in range(1, 7):
+            self.zero_motor.addItem(f"J{motor}", motor)
+        settings.addWidget(self.zero_motor, 3, 0)
+        settings.addWidget(self.action("zero_joint", "写入关节零点"), 3, 1)
+        self.zero_feedback = QLabel()
+        self.zero_feedback.setWordWrap(True)
+        settings.addWidget(self.zero_feedback, 4, 0, 1, 2)
+        self.zero_motor.currentIndexChanged.connect(self.refresh)
         self.config_note = QLabel("写入配置前，请支撑机械臂并失能六轴。设置夹爪零点还需失能夹爪。")
         self.config_note.setWordWrap(True)
-        settings.addWidget(self.config_note, 3, 0, 1, 2)
+        settings.addWidget(self.config_note, 5, 0, 1, 2)
         tabs.addTab(setup, "配置")
         root.addWidget(tabs)
         self.status = QLabel()
@@ -194,12 +204,34 @@ class MacWindow(QWidget):
             self.session.close()
             self.session = None
         self.was_ready = False
+        self.zero_motor.setCurrentIndex(0)
 
     def seed_joint(self):
         if self.session:
             angles = self.session.snapshot()["angles"]
             if angles is not None:
                 self.target.setValue(angles[self.joint.currentIndex()] / 1000)
+
+    def confirm_joint_zero(self):
+        session = self.session
+        motor = self.zero_motor.currentData()
+        if motor is None:
+            return
+        data = session.snapshot()
+        if data["zero_blocker"]:
+            raise ValueError(data["zero_blocker"])
+        angle = data["angles"][motor - 1]
+        prompt = (
+            f"J{motor} 当前反馈为 {angle / 1000:.3f}°。写入将更改这个关节的零点，影响后续运动。\n\n"
+            f"请确认机械臂已支撑，J{motor} 已按本型号的单关节标定要求摆到参考位置并保持静止。"
+            f"确认写入 J{motor} 零点？"
+        )
+        answer = QMessageBox.question(
+            self, f"写入 J{motor} 零点", prompt, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if answer == QMessageBox.Yes and self.session is session:
+            session.zero_joint(motor, angle)
+            self.notice.clear()
 
     def perform(self, key, prompt):
         if not self.session:
@@ -217,6 +249,10 @@ class MacWindow(QWidget):
         ):
             return
         try:
+            if key == "zero_joint":
+                self.confirm_joint_zero()
+                self.refresh()
+                return
             if key == "move":
                 self.session.move(
                     self.joint.currentIndex(), round(self.target.value() * 1000), self.speed.value()
@@ -285,6 +321,12 @@ class MacWindow(QWidget):
         self.buttons["zero_gripper"].setEnabled(
             configurable and gripper is not None and not (gripper[1] & 0x40)
         )
+        zero_blocker = data.get("zero_blocker", "请先连接机械臂")
+        self.buttons["zero_joint"].setEnabled(
+            not zero_blocker and self.zero_motor.currentData() is not None
+        )
+        self.buttons["zero_joint"].setToolTip(zero_blocker)
+        self.zero_feedback.setText(data.get("zero_result") or zero_blocker)
         pose = data.get("pose")
         pose_text = "—" if pose is None else " / ".join(f"{value:.2f}" for value in pose)
         lines = [

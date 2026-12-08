@@ -8,7 +8,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import can
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QMessageBox, QTabWidget
 
 from scripts.mac_arm import DRIVES, JOINTS, ArmSession
 from scripts.mac_window import MacWindow
@@ -153,6 +153,112 @@ class MacControlTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.session.set_role(True)
         self.assertIsNone(self.peer.recv(0))
+
+    def test_zero_joint_ids_and_device_response(self):
+        self.seed()
+        for motor in range(1, 7):
+            with self.subTest(motor=motor):
+                self.session.zero_joint(motor, ANGLES[motor - 1])
+                self.assertEqual(self.received(), (0x475, bytes([motor, 0xAE, 0, 0x7F, 0xFF, 0, 0, 0])))
+                self.inject(0x476, bytes([0x75, 1]) + bytes(6))
+                wait_until(lambda: f"已确认 J{motor}" in self.session.snapshot()["zero_result"])
+                self.assertIsNone(self.session.snapshot()["angles"])
+                self.seed()
+        for motor in (0, 7, -1, True, 4.0):
+            with self.assertRaises(ValueError):
+                self.session.zero_joint(motor, 0)
+        self.assertIsNone(self.peer.recv(0))
+
+    def test_zero_joint_timeout_failure_and_guards(self):
+        self.seed()
+        with patch("scripts.mac_arm.FRESH", 0), self.assertRaisesRegex(ValueError, "反馈"):
+            self.session.zero_joint(4, ANGLES[3])
+        self.session.enable()
+        self.received()
+        with self.assertRaisesRegex(ValueError, "失能"):
+            self.session.zero_joint(4, ANGLES[3])
+        self.session.disable()
+        self.received()
+        for flags in (0x40, 0x20):
+            self.seed(drives=flags)
+            with self.assertRaisesRegex(ValueError, "失能"):
+                self.session.zero_joint(4, ANGLES[3])
+        self.seed(mode=7)
+        with self.assertRaisesRegex(ValueError, "模式"):
+            self.session.zero_joint(4, ANGLES[3])
+        self.seed()
+        self.inject(0x2A1, bytes.fromhex("0007000000000000"))
+        wait_until(lambda: "COLLISION" in self.session.snapshot()["zero_blocker"])
+        with self.assertRaisesRegex(ValueError, "COLLISION"):
+            self.session.zero_joint(4, ANGLES[3])
+        self.assertIsNone(self.peer.recv(0))
+        self.seed()
+        wait_until(lambda: not self.session.snapshot()["zero_blocker"])
+        self.session.zero_joint(4, ANGLES[3])
+        self.received()
+        self.inject(0x476, bytes.fromhex("7101000000000000"))
+        wait_until(lambda: 0x476 in self.session.seen)
+        with patch("scripts.mac_arm.ZERO_REPLY_TIMEOUT", 0):
+            self.assertIn("结果未知", self.session.snapshot()["zero_result"])
+            with self.assertRaisesRegex(ValueError, "结果未知"):
+                self.session.zero_joint(5, ANGLES[4])
+            with self.assertRaisesRegex(ValueError, "结果未知"):
+                self.session.enable()
+        self.inject(0x476, bytes.fromhex("7500000000000000"))
+        wait_until(lambda: "未确认 J4" in self.session.snapshot()["zero_result"])
+        self.assertIsNone(self.peer.recv(0))
+
+    def test_ui_writes_only_confirmed_stationary_joint(self):
+        with patch("scripts.mac_window.devices", return_value=[]):
+            window = MacWindow()
+        self.addCleanup(window.close)
+        window.session = self.session
+        tabs = window.findChild(QTabWidget)
+        tabs.setCurrentIndex(tabs.count() - 1)
+        self.assertEqual(tabs.tabText(tabs.currentIndex()), "配置")
+        angles = (-7445, -2396, 2324, -106685, -66096, 6008)
+        self.seed(angles=angles)
+        self.inject(0x2A1, bytes.fromhex("0001000000000000"))
+        wait_until(lambda: self.session.snapshot()["status"][1] == "EMERGENCY_STOP")
+        window.refresh()
+        button = window.buttons["zero_joint"]
+        self.assertFalse(button.isEnabled())
+        window.zero_motor.setCurrentIndex(window.zero_motor.findText("J4"))
+        self.assertTrue(button.isEnabled())
+        self.assertFalse(window.buttons["enable"].isEnabled())
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as confirm:
+            button.click()
+            self.assertIn("J4 当前反馈为 -106.685°", confirm.call_args.args[2])
+            self.assertEqual(confirm.call_args.args[-1], QMessageBox.No)
+        self.assertIsNone(self.peer.recv(0))
+
+        def shift_joint(*args):
+            self.seed(angles=(*angles[:3], -105000, *angles[4:]))
+            return QMessageBox.Yes
+
+        with patch.object(QMessageBox, "question", side_effect=shift_joint):
+            button.click()
+        self.assertIn("位置已变化", window.notice.text())
+        self.assertIsNone(self.peer.recv(0))
+        self.seed(angles=angles)
+        self.inject(0x2A1, bytes.fromhex("0001000000000000"))
+        wait_until(lambda: self.session.snapshot()["status"][1] == "EMERGENCY_STOP")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            button.click()
+        self.assertEqual(self.received(), (0x475, bytes.fromhex("04ae007fff000000")))
+        self.assertFalse(button.isEnabled())
+        self.assertIn("等待控制器", window.zero_feedback.text())
+        self.inject(0x476, bytes.fromhex("7501000000000000"))
+        wait_until(lambda: "已确认 J4" in self.session.snapshot()["zero_result"])
+        self.inject(0x2A6, struct.pack(">ii", angles[2], 12))
+        wait_until(lambda: self.session.snapshot()["angles"] == (*angles[:3], 12, *angles[4:]))
+        window.refresh()
+        self.assertEqual(window.rows[3][0].text(), "0.012°")
+        self.assertIn("已确认 J4", window.zero_feedback.text())
+        self.assertIsNone(self.peer.recv(0))
+        window.toggle_connection()
+        self.assertIsNone(window.zero_motor.currentData())
+        self.assertFalse(button.isEnabled())
 
     def test_stop_disable_reset_and_partial_write(self):
         self.enable()
