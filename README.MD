@@ -2,6 +2,42 @@
 
 [EN](README(EN).md)
 
+
+## macOS 原生桌面版
+
+已在 Apple Silicon、macOS 26.7.3、Python 3.12、candleLight USB-CAN（`1d50:606f`）和 PiPER 固件 `S-V1.9-0` 上验证。Mac 通过 libusb 直接访问转接器的通道 0，使用经典 CAN 1 Mbit/s。夹爪控制适配标准 70 mm 夹爪。
+
+已有 Homebrew 的 Mac，可在终端中从存放项目的目录执行：
+
+```sh
+git clone https://github.com/ark930/Piper_sdk_ui.git
+cd Piper_sdk_ui
+brew install uv libusb
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements-macos.txt
+./PiPER.command
+```
+
+完成安装后，在 Finder 双击 `PiPER.command`，或在仓库根目录执行 `.venv/bin/python piper_ui.py`。打开的窗口标题为 **PiPER SDK UI · macOS**。
+
+1. 给机械臂上电，接好 USB-CAN。点击 **查找适配器**，选择与该机械臂相连的 USB 地址，再点 **连接**。连接只触发六次电机限位查询。收到反馈后，表格显示六轴角度、驱动状态和可用角度范围。
+2. **使能六轴** 需要待机或 CAN 控制模式、正常的机械臂和驱动器状态、完整反馈，以及位于 SDK 和实机共同限位内的起姿。表中的“越限”标出具体关节。若显示 `TEACHING_MODE`，先在机械臂上完成当前示教操作并退出示教。重新读取电机限位后需要再次使能。
+3. 点 **使能六轴**，等六个驱动器确认。选择一个关节，目标框会带入该轴实测角度。输入绝对角度和速度（初始 5%），点 **发送关节目标**。程序使用发送时另外五轴的实测角度。**六轴回零** 会移动所有关节。夹爪开度单位为 mm，点击 **发送夹爪目标** 后生效。
+4. **诊断** 显示末端位姿和六轴正解。连接时会读取各电机最大速度，点击查询可读取固件和六轴最大加速度。**配置** 支持设置主从角色、安装方向、夹爪零点和恢复默认电机限位。配置前需支撑机械臂并失能六轴，写入夹爪零点还需失能夹爪。
+5. 需要停止时点击 **停止**。支撑好机械臂后可使用 **失能六轴** 或 **复位**。断开 USB、关闭窗口只是结束本地通信，电机可能仍然使能。关键反馈过期 0.5 秒或报告故障时，界面撤销本次运动权限；恢复连接后需再次手动使能。
+
+若适配器列表为空，可用 `system_profiler SPUSBDataType` 核对设备是否出现在 macOS 的 USB 树中。若显示 USB busy，请先关闭占用这个适配器的程序或虚拟机，再重新连接。
+
+从仓库根目录运行离线验证：
+
+```sh
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+测试通过时输出 `OK`。测试使用虚拟 CAN 和模拟 USB，涵盖关节与夹爪命令、重连、过期反馈、限位和部分发送失败。实机验证覆盖 USB-CAN 双向限位查询、反馈显示、固件读取和重新连接；运动与配置写入使用虚拟总线验收。
+
+## Ubuntu 版本
+
 |Ubuntu |STATE|
 |---|---|
 |![ubuntu18.04](https://img.shields.io/badge/Ubuntu-18.04-orange.svg)|![Pass](https://img.shields.io/badge/Pass-blue.svg)|

@@ -807,12 +807,17 @@ class MainWindow(QWidget):
             self.text_edit.append("[Error]: No running process to terminate.")
 
     def close(self):
-        self.joint_control_window.close()
+        if hasattr(self, "joint_control_window"):
+            self.joint_control_window.close()
         return super().close()
 # 运行程序的入口函数
 def main():
     app = QApplication(sys.argv)
-    window = MainWindow()
+    if sys.platform == "darwin":
+        from scripts.mac_window import MacWindow
+        window = MacWindow()
+    else:
+        window = MainWindow()
     window.show()
     sys.exit(app.exec_())
 

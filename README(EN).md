@@ -2,6 +2,30 @@
 
 [中文](README.MD)
 
+
+## Native macOS desktop
+
+Tested on Apple Silicon with macOS 26.7.3, Python 3.12, the candleLight USB-CAN adapter (`1d50:606f`), and PiPER firmware `S-V1.9-0`. The app uses libusb, classic CAN at 1 Mbit/s on channel 0, and the standard 70 mm gripper.
+
+From a directory where you keep projects, use Homebrew and run:
+
+```sh
+git clone https://github.com/ark930/Piper_sdk_ui.git
+cd Piper_sdk_ui
+brew install uv libusb
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements-macos.txt
+./PiPER.command
+```
+
+After setup, double-click `PiPER.command` in Finder or run `.venv/bin/python piper_ui.py` from the repository root. In the **PiPER SDK UI · macOS** window, select the USB adapter and click **连接** (Connect). The app queries the six motor limits and displays live joint, driver and gripper feedback. The diagnostics tab also shows end pose, forward kinematics, firmware and motor limits.
+
+Click **使能六轴** (Enable) in standby or CAN control mode. The app checks feedback, faults and the intersection of SDK and hardware joint limits. After all six drives confirm, select a joint, enter an absolute angle in degrees, set the speed (initially 5%), and click **发送关节目标** (Send target). The other targets come from live feedback. Home, gripper, stop, disable and reset have separate controls. Closing the app disconnects USB and may leave the motors enabled. Feedback loss revokes motion control until the operator enables again. The configuration tab supports role, installation direction, gripper zero and restoring default motor limits.
+
+From the repository root, run `.venv/bin/python -m unittest discover -s tests -v` for the virtual CAN and USB tests. They print `OK` on success. Hardware verification covered feedback, limit and firmware queries, and reconnect. Motion and configuration writes were verified on virtual CAN.
+
+## Ubuntu
+
 |Ubuntu |STATE|
 |---|---|
 |![ubuntu18.04](https://img.shields.io/badge/Ubuntu-18.04-orange.svg)|![Pass](https://img.shields.io/badge/Pass-blue.svg)|
