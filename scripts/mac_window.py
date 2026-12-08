@@ -59,15 +59,16 @@ class MacWindow(QWidget):
         control = QGroupBox("手动控制")
         panel = QGridLayout(control)
         self.buttons = {}
-        for col, (key, label, prompt) in enumerate(
-            (
-                ("enable", "使能六轴", None),
-                ("disable", "失能六轴", "失能后机械臂可能下落。已支撑机械臂并继续？"),
-                ("stop", "停止", None),
-                ("reset", "复位", "复位可能释放电机。已支撑机械臂并继续？"),
-            )
+        controls = QHBoxLayout()
+        for key, label, prompt in (
+            ("standby", "待机", "请支撑好机械臂。从示教切换时，请确认已置于规定零位且示教灯已熄灭。切换到待机？"),
+            ("enable", "使能六轴", None),
+            ("disable", "失能六轴", "失能后机械臂可能下落。已支撑机械臂并继续？"),
+            ("stop", "停止", None),
+            ("reset", "复位", "复位可能释放电机。已支撑机械臂并继续？"),
         ):
-            panel.addWidget(self.action(key, label, prompt), 0, col)
+            controls.addWidget(self.action(key, label, prompt))
+        panel.addLayout(controls, 0, 0, 1, 4)
         self.joint = QComboBox()
         self.joint.addItems([f"J{i}" for i in range(1, 7)])
         self.joint.currentIndexChanged.connect(self.seed_joint)
@@ -306,6 +307,9 @@ class MacWindow(QWidget):
         status_text = f"{system[0]} · {system[1]} · 0x{system[2]:04X}" if system else "—"
         width_text = f"{gripper[0] / 1000:.3f} mm (0x{gripper[1]:02X})" if gripper else "—"
         self.feedback.setText(f"模式 / 状态 / 错误　{status_text}　　 夹爪反馈　{width_text}")
+        standby_blocker = data.get("standby_blocker", "请先连接机械臂")
+        self.buttons["standby"].setEnabled(not standby_blocker)
+        self.buttons["standby"].setToolTip(standby_blocker or "切换控制模式至 STANDBY")
         self.buttons["enable"].setEnabled(
             online and not data.get("blocker") and not ready and not data.get("pending")
         )
@@ -314,7 +318,8 @@ class MacWindow(QWidget):
         for key in ("reset", "query_limits", "query_diagnostics"):
             self.buttons[key].setEnabled(online)
         configurable = (
-            online and bool(system) and drives is not None and not any(v & 0x40 for v in drives)
+            online and bool(system) and not data.get("standby_pending")
+            and drives is not None and not any(v & 0x40 for v in drives)
         )
         for key in ("set_role", "restore_limits", "set_mount"):
             self.buttons[key].setEnabled(configurable)

@@ -125,6 +125,80 @@ class MacControlTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "J1"):
             self.session.enable()
 
+    def test_standby_after_teaching_from_control_tab(self):
+        with patch("scripts.mac_window.devices", return_value=[]):
+            window = MacWindow()
+        self.addCleanup(window.close)
+        button = window.buttons["standby"]
+        self.assertFalse(button.isEnabled())
+        window.session = self.session
+        self.seed(mode=2, drives=0x40)
+        # Actual 0x2A1 captured during the bench recording.
+        self.inject(0x2A1, bytes.fromhex("0200010100000000"))
+        wait_until(lambda: "录制中" in self.session.snapshot()["standby_blocker"])
+        window.refresh()
+        self.assertFalse(button.isEnabled())
+        self.assertIn("结束录制", window.status.text())
+        with self.assertRaisesRegex(ValueError, "录制"):
+            self.session.standby()
+        self.inject(0x2A1, bytes.fromhex("0200010200000000"))
+        wait_until(lambda: not self.session.snapshot()["standby_blocker"])
+        window.refresh()
+        self.assertTrue(button.isEnabled())
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No):
+            button.click()
+        self.assertIsNone(self.peer.recv(0))
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            button.click()
+        self.assertEqual(self.received(), (0x151, bytes.fromhex("0001000000000000")))
+        self.assertFalse(button.isEnabled())
+        self.assertIn("等待控制器", window.status.text())
+        self.inject(0x2A1, bytes.fromhex("0000010200000000"))
+        wait_until(lambda: not self.session.snapshot()["standby_pending"])
+        window.refresh()
+        self.assertIn("STANDBY", window.feedback.text())
+        self.assertFalse(button.isEnabled())
+        self.assertTrue(window.buttons["enable"].isEnabled())
+        self.assertFalse(window.buttons["home"].isEnabled())
+        self.assertIsNone(self.peer.recv(0))
+
+    def test_standby_blocks_stale_feedback_faults_and_playback(self):
+        self.seed(mode=2)
+        with patch("scripts.mac_arm.FRESH", 0), self.assertRaisesRegex(ValueError, "反馈"):
+            self.session.standby()
+        for raw, reason in (
+            ("0200010300000000", "回放"),
+            ("0200010400000000", "回放"),
+            ("0201010000000000", "EMERGENCY_STOP"),
+            ("0200010000000100", "0x0100"),
+        ):
+            self.inject(0x2A1, bytes.fromhex(raw))
+            wait_until(lambda: reason in self.session.snapshot()["standby_blocker"])
+            with self.assertRaisesRegex(ValueError, reason):
+                self.session.standby()
+        self.assertIsNone(self.peer.recv(0))
+
+    def test_standby_drops_motion_permission_and_allows_explicit_retry(self):
+        self.enable()
+        self.inject(0x2A1, bytes.fromhex("0100010000000000"))
+        wait_until(lambda: self.session.snapshot()["status"][0] == "CAN_CTRL")
+        self.session.standby()
+        self.assertEqual(self.received()[0], 0x151)
+        self.assertFalse(self.session.snapshot()["ready"])
+        with self.assertRaisesRegex(ValueError, "等待"):
+            self.session.standby()
+        with patch("scripts.mac_arm.STANDBY_TIMEOUT", 0):
+            with self.assertRaisesRegex(ValueError, "尚未收到"):
+                self.session.enable()
+            with self.assertRaisesRegex(ValueError, "尚未收到"):
+                self.session.move(None, 0, 5)
+            self.session.standby()
+            self.assertEqual(self.received(), (0x151, bytes.fromhex("0001000000000000")))
+        self.session.stop()
+        self.assertEqual(self.received()[0], 0x150)
+        self.assertFalse(self.session.snapshot()["standby_pending"])
+        self.assertIsNone(self.peer.recv(0))
+
     def test_query_and_configuration(self):
         self.session.query_limits()
         for motor in range(1, 7):

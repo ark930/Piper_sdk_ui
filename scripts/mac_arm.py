@@ -20,6 +20,7 @@ from piper_sdk.piper_msgs.msg_v2 import (
 from piper_sdk.piper_msgs.msg_v2 import (
     ArmMsgType as T,
 )
+from piper_sdk.piper_msgs.msg_v2.feedback.arm_feedback_status import ArmMsgFeedbackStatusEnum as Status
 from piper_sdk.piper_param import C_PiperParamManager
 from piper_sdk.protocol.protocol_v2 import C_PiperParserV2
 
@@ -29,6 +30,7 @@ REQUIRED = (0x2A1, *JOINTS, *DRIVES)
 END_POSE = (0x2A2, 0x2A3, 0x2A4)
 TRACKED = frozenset((*REQUIRED, *END_POSE, 0x2A8, 0x473, 0x476, 0x47C, 0x4AF))
 FRESH = 0.5
+STANDBY_TIMEOUT = 2.0
 ZERO_REPLY_TIMEOUT = 2.0
 ZERO_POSE_TOLERANCE = 500  # millidegrees, between opening and accepting the dialog
 PARAMS = C_PiperParamManager().GetPiperParamOrigin()
@@ -54,6 +56,7 @@ class ArmSession:
         self.closed = False
         self.enable_request = None
         self.confirmed = False
+        self.standby_request = None
         self.pending_zero = None  # (motor, send time); the 0x476 reply has no motor number
         self.zero_result = ""
         self.done = threading.Event()
@@ -81,7 +84,14 @@ class ArmSession:
                         self._disarm()
                     self.codec.DecodeMessage(frame, self.rx)
                     self.seen[frame.arbitration_id] = now
-                    if frame.arbitration_id == 0x473:
+                    if (
+                        frame.arbitration_id == 0x2A1
+                        and self.standby_request is not None
+                        and now >= self.standby_request
+                        and self.rx.arm_status_msgs.ctrl_mode == Status.CtrlMode.STANDBY
+                    ):
+                        self.standby_request = None
+                    elif frame.arbitration_id == 0x473:
                         reply = self.rx.arm_feedback_current_motor_angle_limit_max_spd
                         if 1 <= reply.motor_num <= 6:
                             self.motor_limits[reply.motor_num] = (
@@ -141,9 +151,17 @@ class ArmSession:
             return self.error or "连接已关闭"
         if self.pending_zero:
             return self._zero_reply_status(now)
+        if self.standby_request is not None:
+            return self._standby_wait(now)
         if not self._fresh(REQUIRED, now):
             return "等待完整的六轴角度、驱动器及机械臂状态反馈"
         status = self.rx.arm_status_msgs
+        if not status.err_code and status.arm_status == Status.ArmStatus.NORMAL:
+            teaching = self._teaching_blocker()
+            if teaching:
+                return teaching
+            if status.ctrl_mode == Status.CtrlMode.TEACHING_MODE:
+                return "TEACHING_MODE · 示教已结束，可点击「待机」"
         if status.arm_status or status.err_code or status.ctrl_mode not in (0, 1):
             return f"控制模式 {status.ctrl_mode.name}，状态 {status.arm_status.name}，错误 0x{status.err_code:04X}"
         if any(flags & ~0x40 for flags in self._drives()):
@@ -189,6 +207,8 @@ class ArmSession:
                 if online and self._fresh(END_POSE, now)
                 else None,
                 blocker=self._blocker(now),
+                standby_blocker=self._standby_blocker(now),
+                standby_pending=self.standby_request is not None,
                 zero_blocker=self._zero_blocker(now),
                 zero_result=self._zero_reply_status(now),
                 ready=self.confirmed,
@@ -282,11 +302,58 @@ class ArmSession:
                 protective=True,
                 arm_motion_ctrl_1=ArmMsgMotionCtrl_1(1, 0, 0),
             )
+            self.standby_request = None
 
     def reset(self):
         with self.lock:
             self._disarm()
             self._emit(T.PiperMsgMotionCtrl_1, arm_motion_ctrl_1=ArmMsgMotionCtrl_1(2, 0, 0))
+            self.standby_request = None
+
+    def _teaching_blocker(self):
+        status = self.rx.arm_status_msgs
+        teach = Status.TeachingState
+        if status.teach_status == teach.START_RECORDING:
+            return f"{status.ctrl_mode.name} · 示教录制中。将机械臂置于规定零位，短按腕部示教键结束录制。"
+        if status.teach_status not in (teach.DISABLED, teach.STOP_RECORDING, teach.TERMINATE_EXECUTION):
+            return f"示教状态 {status.teach_status.name}，请先结束示教或轨迹回放"
+        return ""
+
+    def _standby_wait(self, now):
+        if now - self.standby_request >= STANDBY_TIMEOUT:
+            return "尚未收到 STANDBY 反馈，请核对当前模式后重试「待机」"
+        return "等待控制器反馈 STANDBY"
+
+    def _standby_blocker(self, now):
+        if self.closed or self.error:
+            return self.error or "连接已关闭"
+        if self.pending_zero:
+            return self._zero_reply_status(now)
+        if not self._fresh((0x2A1,), now):
+            return "等待机械臂模式反馈"
+        status = self.rx.arm_status_msgs
+        if status.ctrl_mode == Status.CtrlMode.STANDBY:
+            return "当前已是 STANDBY"
+        if (
+            status.err_code
+            or status.arm_status != Status.ArmStatus.NORMAL
+            or status.ctrl_mode == Status.CtrlMode.UNKNOWN
+        ):
+            return f"模式 {status.ctrl_mode.name}，状态 {status.arm_status.name}，错误 0x{status.err_code:04X}"
+        if self.standby_request is not None and now - self.standby_request < STANDBY_TIMEOUT:
+            return self._standby_wait(now)
+        return self._teaching_blocker()
+
+    def standby(self):
+        with self.lock:
+            now = time.monotonic()
+            reason = self._standby_blocker(now)
+            if reason:
+                raise ValueError(reason)
+            self._disarm()
+            mode = ArmMsgMotionCtrl_2(ctrl_mode=0, move_mode=1, move_spd_rate_ctrl=0)
+            self._emit(T.PiperMsgMotionCtrl_2, arm_motion_ctrl_2=mode)
+            self.standby_request = now
 
     def _require_enabled(self):
         now = time.monotonic()
@@ -333,6 +400,8 @@ class ArmSession:
             )
 
     def _require_disabled(self):
+        if self.standby_request is not None:
+            raise ValueError(self._standby_wait(time.monotonic()))
         if not self._fresh((*DRIVES, 0x2A1), time.monotonic()) or any(
             v & 0x40 for v in self._drives()
         ):
@@ -372,6 +441,8 @@ class ArmSession:
             return self.error or "连接已关闭"
         if self.pending_zero:
             return self._zero_reply_status(now)
+        if self.standby_request is not None:
+            return self._standby_wait(now)
         if not self._fresh(REQUIRED, now):
             return "等待六轴角度、驱动及机械臂状态反馈"
         if self.enable_request is not None or any(self._drives()):
